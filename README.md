@@ -1,81 +1,192 @@
 # claude-box
 
-Claude Code stays on the host as the TUI and harness; its Bash tool runs inside a NixOS microVM (a *box*).
-Each box is built from an *environment*, a NixOS module in `envs/`, so the tools, variables and files an
-agent works with are code, and several environments can run against the same project side by side.
+Run Claude Code as usual, but have every shell command it runs happen inside a disposable Linux VM
+instead of on your machine.
 
-Claude Code hands every shell command to `CLAUDE_CODE_SHELL_PREFIX`. That is `claude-box-exec`, which
-carries the command into the box over a shared ssh connection (about 20 ms per command). The file tools
-keep running on the host, on the same files: the project is shared into the box with virtiofs at
-`/work/<directory name>`.
+You keep the normal Claude Code window on your computer. Its file tools still edit your project
+directly. Only the Bash tool is redirected: commands run in a small NixOS virtual machine (a *box*)
+that sees your project at `/work/<directory name>`. What is installed in that machine is described
+in a short Nix file, so you can have one box with Postgres, another with a different compiler, and
+start either in seconds.
 
-## Requirements
+## What you need
 
-Linux with KVM, Nix with flakes, systemd user units, `jq`, `ssh`, `uuidgen` and Claude Code.
-Nothing needs root. x86_64 only as written.
+- Linux on x86_64 with KVM (`ls /dev/kvm` should show a file)
+- [Nix](https://nixos.org/download) with flakes enabled
+- [Claude Code](https://claude.com/claude-code), already logged in
+- systemd user services, which every mainstream desktop Linux has
 
-## Install
+Nothing needs root.
 
-```sh
-git clone https://github.com/igouss/claude-box ~/.config/claude-box
-ln -s ~/.config/claude-box/claude-box ~/.local/bin/claude-box
-```
-
-The script finds the flake beside itself, so the directory can live anywhere.
-
-## Use
+## Try it
 
 ```sh
 cd ~/some/project
-claude-box run default                 # Claude Code, with Bash in the box default-project
-claude-box run default <session-id>    # resume that session in that box
-claude-box run default --json          # stream-json in and out
-claude-box up default                  # only make and start the box
-claude-box list | sessions | inspect <box> | shell <box> [cmd] | stop <box> | rm [-f] <box>
+nix run github:igouss/claude-box -- run default
 ```
 
-The first box downloads a NixOS guest (about 500 MB); later ones build in seconds and boot in about 8 s.
-A box's VM is the user unit `claude-box@<box>`, so `systemctl --user` and `journalctl --user -u` work on it.
+The first start downloads a NixOS guest, about 500 MB. After that a box is up in about 10 seconds, and
+a box that is already running is reused at once.
 
-## Environments
+Claude Code opens as normal. Ask it to run `hostname` and you will see the box's name, not your machine's.
 
-`envs/<name>.nix`, or `envs/<name>/default.nix` with files beside it. Anything NixOS can configure is
-available; `box.nix` adds a few options:
+## Install
+
+With [home-manager](https://github.com/nix-community/home-manager):
 
 ```nix
-{ pkgs, ... }: {
-  imports = [ ../default.nix ];
-  environment.systemPackages = [ pkgs.postgresql ];
-  environment.variables.EXAMPLE = "seen by every command";
-  box.files."notes/readme.txt".source = ./readme.txt;       # into the box user's home
-  box.files.".config/tool/config.toml".text = "x = 1";
-  box.mounts = [ { source = "/home/me/data"; target = "/data"; readOnly = true; } ];
-  box.store = "overlay";    # or "host"
-  microvm.mem = 4096;
+{
+  inputs.claude-box.url = "github:igouss/claude-box";
+
+  # in your home configuration's modules:
+  #   claude-box.homeManagerModules.default
+  programs.claude-box.enable = true;
 }
 ```
 
-`claude-box run <name>` uses the box `<name>-<directory name>`. An edited environment is rebuilt at
-the box's next start.
+Without it:
 
-A project's own `devenv.nix`, `flake.nix` or `shell.nix` is resolved on the host and laid over the
-environment.
+```sh
+nix profile install github:igouss/claude-box
+```
 
-## The Nix store
+Either way you get the `claude-box` command.
 
-Every box reads the host's `/nix/store`, so nothing is copied into an image. For nix commands inside a box:
+## Everyday use
 
-- `box.store = "overlay"` (default): the box has its own daemon and a writable layer over the host's
-  store. What it builds stays in the box; it fetches only what the host lacks.
-- `box.store = "host"`: the box talks to the host's daemon, and what it builds lands in the host's
-  store. A box in this mode can make the host build anything.
+```sh
+claude-box run default                 # Claude Code in this directory, Bash in the box
+claude-box run default <session-id>    # pick a conversation back up
+claude-box list                        # your boxes and whether they are running
+claude-box shell <box>                 # a terminal inside a box
+claude-box shell <box> cargo test      # one command inside a box
+claude-box stop <box>                  # shut the VM down; its files stay
+claude-box rm <box>                    # delete the box
+```
 
-## kache
+A box is named after the environment and the directory, such as `default-myproject`. When you leave
+Claude Code, the session id is printed so you can resume later. The box keeps running between
+sessions until you stop it or reboot.
 
-With kache on the host, a box compiles through it with the host's rustup toolchain and reads the
-host's cache read-only.
+Anything after the environment name is passed to `claude`, so `claude-box run default --model opus` and
+`claude-box run default -p "run the tests"` work as you would expect.
 
-## Isolation
+### What is shared with your machine
 
-A box is a convenience boundary, not a hardened one: the project directory is shared read-write, the guest
-has outbound network, and `box.store = "host"` gives it the host's nix daemon.
+- **Your project**, read-write. A file changed in the box is changed on your disk, and the other way round.
+- **The Nix store.** The box uses the packages already on your machine instead of downloading its own.
+- **A home directory per box**, kept in `~/.local/state/claude-box/<box>/home`, so shell history and
+  tool caches survive restarts.
+
+Your real home directory, your ssh keys and your other projects are not visible in the box.
+
+## Environments
+
+An environment says what is in the box. `default` comes with claude-box and has git, a C compiler,
+curl, jq, ripgrep and make.
+
+To make your own, put a flake in `~/.config/claude-box`:
+
+```nix
+{
+  inputs.claude-box.url = "github:igouss/claude-box";
+
+  outputs = { claude-box, ... }: {
+    claudeBoxes.x86_64-linux.postgres = claude-box.lib.mkBox {
+      modules = [
+        claude-box.nixosModules.default        # start from the default tools
+        ({ pkgs, ... }: {
+          environment.systemPackages = [ pkgs.nodejs ];
+          services.postgresql.enable = true;
+          environment.variables.DATABASE_URL = "postgres:///postgres";
+          microvm.mem = 4096;                  # MiB of memory
+        })
+      ];
+    };
+  };
+}
+```
+
+Then `claude-box run postgres`. Run `claude-box envs` to see the names available. Anything NixOS can
+configure can go in an environment; after you edit one, the box is rebuilt the next time it starts.
+
+A few extra options exist for boxes:
+
+| Option | What it does |
+|---|---|
+| `box.files."path".text` or `.source` | put a file in the box user's home |
+| `box.mounts = [ { source; target; readOnly; } ]` | share another directory of your machine |
+| `box.store = "overlay"` | keep what the box builds with Nix inside the box (see below) |
+| `microvm.vcpu`, `microvm.mem` | CPUs and memory; the defaults are 4 and 8192 MiB |
+
+### A box that belongs to a project
+
+If a project should always get the same box, declare it in the project's own flake:
+
+```sh
+cd ~/some/project
+nix flake init -t github:igouss/claude-box
+```
+
+This writes a `flake.nix` with a box that starts every command in the project's dev shell.
+`claude-box run default` in that directory then uses it.
+
+If a project has a `devenv.nix`, `flake.nix` or `shell.nix` but declares no box, its dev environment is
+still applied on top of whichever environment you start.
+
+### A lighter box, without a VM
+
+```sh
+CLAUDE_BOX_BACKEND=namespace claude-box up default
+```
+
+This makes the box a Linux namespace on your own kernel instead of a VM. Commands start in a fraction
+of a second and the box uses no memory while idle. Services in the environment (such as Postgres)
+do not run, and the separation from your machine is weaker. It is a good fit for quick checks.
+
+## Sharing caches with your machine
+
+**Nix.** By default a box uses your machine's Nix daemon, so anything it builds or downloads is
+available to your machine and every other box. That also means a box can ask your machine to build
+anything. Set `box.store = "overlay"` in an environment to give the box a private layer instead: it
+still reads what you have, but what it builds stays inside it.
+
+**Rust builds with kache.** If you use kache, boxes read your
+compile cache and publish what they compile for other boxes. To let your machine use those results
+too, set `programs.claude-box.kache.remote = true` in home-manager.
+
+## Driving boxes from Restate
+
+claude-box includes a [Restate](https://restate.dev) service, for running agents in boxes from
+workflows instead of from a terminal: send a prompt to a box over HTTP, race one task across several
+environments, check each result in a clean box, and wait for a person when nothing passes.
+
+```sh
+nix run github:igouss/claude-box#service        # or programs.claude-box.service.enable = true
+curl -X POST <restate-admin>/deployments -H 'content-type: application/json' \
+     -d '{"uri":"http://<this host>:9081/","force":true}'
+
+curl -X POST <restate-ingress>/ClaudeBox/my-box/up -H 'content-type: application/json' \
+     -d '{"env":"default","dir":"/home/me/project"}'
+curl -X POST <restate-ingress>/ClaudeBox/my-box/prompt -H 'content-type: application/json' \
+     -d '{"prompt":"run the tests and fix what fails"}'
+```
+
+The service runs commands and agents for anyone who can reach it or the Restate ingress in front of
+it, so only expose it where you trust the callers. The handlers, the workflow building blocks and
+how a box can call back to Restate are described in [DEVELOPMENT.md](DEVELOPMENT.md).
+
+## When something goes wrong
+
+- **The box does not come up.** Its console is in the journal: `journalctl --user -u claude-box-<box>`.
+- **"no environment '<name>'".** `claude-box envs` lists what exists and which flake each comes from.
+- **A box hangs right at boot with `microvm.mem = 2048`.** That exact amount does not work; use another.
+- **`/dev/kvm` is missing or not writable.** Enable virtualization in the firmware and make sure your
+  user may use KVM.
+- **Start over.** `claude-box rm -f <box>` deletes a box and its home; the next `run` makes a fresh one.
+
+## How safe is it
+
+A box protects your machine from accidents: a stray `rm -rf` or a bad install script stays inside it.
+It is not a security boundary against a determined attacker. Your project directory is writable from
+the box, the box has internet access, and with the default settings it can use your Nix daemon.

@@ -1,0 +1,21 @@
+{
+  "name": "claude-box-service",
+  "private": true,
+  "version": "0.1.0",
+  "description": "claude-box as a Restate virtual object: one object per box",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@restatedev/restate-sdk": "^1.16.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.1",
+    "tsx": "^4.23.1",
+    "typescript": "^7.0.2"
+  }
+}
