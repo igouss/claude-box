@@ -1,0 +1,297 @@
+#!/bin/bash
+# claude-box: Claude Code runs on the host and its Bash tool runs inside a NixOS microVM, a box, that
+# mounts the project at /work/<its directory name>. What a box is, is Nix: flake.nix and box.nix beside
+# this script, and one module per environment in envs/. This script only keeps the per-box facts
+# (box.json), starts the unit claude-box@<box>, and carries commands in over ssh: Claude Code hands every
+# shell command to CLAUDE_CODE_SHELL_PREFIX, which is this script under the name claude-box-exec.
+set -uo pipefail
+here=$(dirname "$(readlink -f "$0")")
+root=${XDG_STATE_HOME:-$HOME/.local/state}/claude-box
+
+usage() {
+  cat >&2 <<EOF
+claude-box run <env> [session-id] [--json] [claude args...]
+    Start Claude Code with its Bash tool in the box <env>-<directory name> (or \$CLAUDE_BOX_NAME), built
+    from $here/envs/<env> on first use and again whenever the flake changed.
+    \$PWD is mounted at /work/<its name>; its host path is a symlink to that inside the box.
+    A session id resumes that session; --json reads and writes stream-json. Prints the session id on exit.
+    The project's own devenv.nix, flake.nix or shell.nix is resolved on the host and laid over the
+    environment. With kache on the host, the box compiles through it with the host's rustup toolchain
+    and reads the host's cache (never writes it).
+claude-box up <env>                  make and start that box without a session; prints its name
+claude-box envs                      the environments
+claude-box list                      boxes
+claude-box sessions                  running sessions
+claude-box inspect <box>             a box's facts, sessions and paths
+claude-box shell <box> [command...]  a shell, or one command, in the box
+claude-box stop <box|session-id|pid>...   end sessions; a box name also stops its VM
+claude-box rm [-f] <box>...          delete boxes and what they kept in their home; -f ends their sessions first
+The VM of a box is the user unit claude-box@<box>: systemctl --user status, journalctl --user -u.
+EOF
+  exit 2
+}
+die() { echo "claude-box: $*" >&2; exit 1; }
+box() { [[ ${1-} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ && -e $root/$1/box.json ]] || die "no box named '${1-}'"; s=$root/$1; }
+# facts <state>: the box's env, dir, work and port
+facts() { local f; mapfile -t f < <(jq -r '.env, .dir, .work, .port' "$1/box.json"); env=${f[0]} dir=${f[1]} work=${f[2]} port=${f[3]}; }
+
+# Run files are <box>/run/<launcher pid> holding the session id; one whose launcher died is dropped.
+runs() {
+  local f
+  for f in "$root"/${1:-*}/run/*; do
+    [[ -e $f ]] || continue
+    if kill -0 "${f##*/}" 2>/dev/null; then echo "$f"; else rm -f "$f"; fi
+  done
+}
+
+# The guest's host keys are new at every boot, so they are not remembered. One connection per box is
+# kept open and shared, which leaves a command about 30 ms of ssh.
+ssh_box() {
+  ssh -F none -i "$root/ssh/id" -p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR -o ControlMaster=auto -o ControlPath="${XDG_RUNTIME_DIR:-/tmp}/claude-box-%C" -o ControlPersist=120 \
+    "$USER@127.0.0.1" "$@"
+}
+
+# in_box <state> <-t|-T> <shell text>: run it in the box, in the environment's and then the project's
+# settings, in the box's view of $PWD. Needs facts.
+in_box() {
+  local wd=$PWD io
+  io=$(printf %q "$1/io/env.sh")
+  [[ $PWD/ == "$dir"/* ]] && wd=$work${PWD#"$dir"}
+  ssh_box "$2" ". /etc/profile; [ ! -s $io ] || . $io; cd $(printf %q "$wd") && $3"
+}
+
+box_exec() {
+  local cmd=$1 s=${CLAUDE_BOX_STATE:?} rc cwd p env dir work port
+  # The session id changes on /clear and /resume; the launcher reads the last one back on exit.
+  [[ -n ${CLAUDE_CODE_SESSION_ID-} && -e ${CLAUDE_BOX_RUN-} ]] && echo "$CLAUDE_CODE_SESSION_ID" > "$CLAUDE_BOX_RUN"
+  # Hooks come through the prefix too and name host paths, so they stay on the host.
+  # A Bash tool command is the one that ends by recording its cwd in Claude Code's tmpdir.
+  [[ $cmd == *"pwd -P >| "*-cwd ]] || exec bash -c "$cmd"
+  facts "$s"
+  in_box "$s" -T "exec bash -c $(printf %q "$cmd")"; rc=$?
+  # The command recorded its cwd as the box sees it; Claude Code starts the next one there on the host.
+  cwd=${cmd##*pwd -P >| }
+  if [[ -f $cwd ]]; then
+    p=$(<"$cwd"); [[ $p/ == "$work"/* ]] && echo "$dir${p#"$work"}" > "$cwd"
+  fi
+  exit $rc
+}
+
+# The project's own dev environment is resolved on the host, so the host's store and caches serve it;
+# the box sources the result over what its environment gives. devenv's gc roots and the profile keep
+# the store paths from being collected.
+project_env() {
+  local s=$1 out=$1/io/env.sh tc
+  if [[ -e $dir/devenv.nix ]]; then (cd "$dir" && devenv print-dev-env)
+  elif [[ -e $dir/flake.nix ]]; then nix print-dev-env --profile "$s/devshell" "$dir"
+  elif [[ -e $dir/shell.nix ]]; then nix print-dev-env --profile "$s/devshell" -f "$dir/shell.nix"
+  fi > "$out.new" || die "the project's dev environment did not evaluate"
+  # The host's kache store holds what the host's toolchain built, so the box compiles with the same
+  # one, after any cargo the environment or the project brings.
+  if kache_host && tc=$(cd "$dir" && rustup which rustc 2>/dev/null); then echo "export PATH=\$PATH:${tc%/*}" >> "$out.new"; fi
+  mv "$out.new" "$out"
+}
+
+# Start the box's VM unless it runs, building it first when the flake or the box's facts changed.
+# Its console is in the unit's journal, and it outlives the session.
+vm_up() {
+  local s=$1 name=${1##*/} unit=claude-box@${1##*/} units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user stamp i
+  systemctl --user is-active --quiet "$unit" && return
+  stamp=$(cd "$here" && { cat "$s/box.json"; find flake.nix flake.lock box.nix envs -type f -print0 | sort -z | xargs -0 sha256sum; } | sha256sum)
+  if [[ ! -e $s/runner || $stamp != "$(cat "$s/stamp" 2>/dev/null)" ]]; then
+    echo "claude-box: building the VM for $name" >&2
+    nix build --impure --out-link "$s/runner" --expr \
+      "(builtins.getFlake \"path:$here\").lib.mkBox (builtins.fromJSON (builtins.readFile \"$s/box.json\"))" \
+      || die "the VM for $name did not build"
+    echo "$stamp" > "$s/stamp"
+  fi
+  [[ $(readlink -f "$units/claude-box@.service") == "$here/claude-box@.service" ]] \
+    || systemctl --user link --force "$here/claude-box@.service" 2>/dev/null || die "could not link claude-box@.service"
+  systemctl --user reset-failed "$unit" 2>/dev/null
+  systemctl --user start "$unit" || die "the VM for $name did not start"
+  for ((i = 0; i < 120; i++)); do
+    ssh_box -T true 2>/dev/null && return
+    systemctl --user is-active --quiet "$unit" || break
+    sleep 0.5
+  done
+  die "the VM for $name did not come up; see journalctl --user -u $unit"
+}
+
+# The host's kache store can serve a box: kache reads a second store that is mounted read-only.
+kache_store=${KACHE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/kache}
+kache_host() { command -v kache kache-engine >/dev/null && [[ -e $kache_store/index.db ]]; }
+
+# The box runs the host's own kache, so reader and writer of that store are one version. Renamed into
+# place, since a box may be running the old one.
+kache_bin() {
+  local b
+  mkdir -p "$root/kache/bin" || return
+  for b in kache kache-engine; do
+    cmp -s "$(command -v $b)" "$root/kache/bin/$b" && continue
+    cp "$(command -v $b)" "$root/kache/bin/.$b" && mv "$root/kache/bin/.$b" "$root/kache/bin/$b" || return
+  done
+}
+
+free_port() {
+  local p
+  while :; do
+    p=$((20000 + RANDOM % 20000))
+    cat "$root"/*/box.json 2>/dev/null | jq -se "any(.port == $p)" >/dev/null && continue
+    (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || { echo "$p"; return; }
+  done
+}
+
+# box_up <env> <state>: write the box's facts, the only part of a box that is not in the flake, and start it
+box_up() {
+  local s=$2 name=${2##*/} kache=null rustup=null
+  if [[ -e $s/box.json ]]; then
+    facts "$s"
+    [[ $dir == "$PWD" ]] || die "$name belongs to $dir; cd there, or set CLAUDE_BOX_NAME"
+    [[ $env == "$1" ]] || die "$name was made from the environment $env, not $1; remove it or set CLAUDE_BOX_NAME"
+  else
+    port=$(free_port)
+  fi
+  mkdir -p "$s"/{io/tmp,home,run} || die "no state directory"
+  [[ -e $root/ssh/id ]] || { mkdir -p "$root/ssh" && ssh-keygen -q -t ed25519 -N '' -C claude-box -f "$root/ssh/id"; } || die "no ssh key"
+  if kache_host; then
+    kache_bin || die "could not copy kache for the box"
+    kache=$(jq -n --arg store "$kache_store" --arg bin "$root/kache/bin" '{$store, $bin}')
+    [[ ! -d $HOME/.rustup ]] || rustup=$(jq -n --arg r "$HOME/.rustup" '$r')
+  fi
+  jq -n --arg name "$name" --arg env "$1" --arg user "$USER" --argjson uid "$(id -u)" --argjson gid "$(id -g)" --arg home "$HOME" \
+    --arg key "$(<"$root/ssh/id.pub")" --argjson port "$port" --arg dir "$PWD" --arg work "/work/${PWD##*/}" --arg state "$s" --arg nixStore "$(command -v nix-store)" \
+    --argjson kache "$kache" --argjson rustup "$rustup" \
+    '{$name, $env, $user, $uid, $gid, $home, $key, $port, $dir, $work, $state, $nixStore, $kache, $rustup}' > "$s/box.json.new" \
+    && mv "$s/box.json.new" "$s/box.json" || die "no box.json"
+  facts "$s"
+  project_env "$s"
+  vm_up "$s"
+}
+
+status() { systemctl --user is-active "claude-box@${1##*/}" 2>/dev/null | sed 's/^active$/running/; s/^inactive$/stopped/'; }
+
+# box_name <env>: the box of that environment for $PWD
+box_name() {
+  [[ ${1-} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || usage
+  [[ -e $here/envs/$1.nix || -e $here/envs/$1/default.nix ]] || die "no environment '$1' in $here/envs"
+  name=${CLAUDE_BOX_NAME:-$1-$(printf %s "${PWD##*/}" | tr -c 'A-Za-z0-9_.-' -)}
+  [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "'$name' is not a box name"
+}
+
+cmd_up() {
+  local name env dir work port
+  box_name "${1-}"; box_up "$1" "$root/$name"; echo "$name"
+}
+
+cmd_run() {
+  local e=${1-} name sid mode=--session-id json=() s run rc env dir work port
+  box_name "$e"; shift
+  if [[ ${1-} =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then sid=$1 mode=--resume; shift; else sid=$(uuidgen); fi
+  if [[ ${1-} == --json ]]; then json=(-p --input-format stream-json --output-format stream-json --verbose); shift; fi
+  s=$root/$name run=$s/run/$$
+  box_up "$e" "$s"
+  echo "$sid" > "$run"
+  trap : INT TERM   # outlive the session so its id is still reported
+  CLAUDE_BOX_STATE=$s CLAUDE_BOX_RUN=$run CLAUDE_CODE_TMPDIR=$s/io/tmp CLAUDE_CODE_SHELL_PREFIX=$here/claude-box-exec \
+    claude "$mode" "$sid" "${json[@]}" \
+    --append-system-prompt "Bash commands run inside a sandbox (the NixOS microVM $name), where $PWD is mounted at $work and $PWD is a symlink to it. Paths that commands print under $work are the same files as under $PWD; the file tools run outside the sandbox and need the $PWD form." "$@"
+  rc=$?
+  sid=$(<"$run"); rm -f "$run"; echo "$sid" > "$s/last"
+  if ((${#json[@]})); then jq -nc --arg name "$name" --arg env "$e" --arg sid "$sid" '{type: "claude_box", $name, $env, session_id: $sid}'
+  else echo "session $sid in box $name; resume with: ${CLAUDE_BOX_NAME:+CLAUDE_BOX_NAME=$name }claude-box run $e $sid" >&2; fi
+  exit $rc
+}
+
+cmd_envs() {
+  local e
+  for e in "$here"/envs/*; do
+    [[ $e == *.nix || -e $e/default.nix ]] && printf '%-16s %s\n' "$(basename "$e" .nix)" "$e"
+  done
+}
+
+cmd_list() {
+  local s env dir work port
+  printf '%-24s %-12s %-10s %-8s %s\n' BOX ENV STATUS SESSIONS DIR
+  for s in "$root"/*/; do
+    s=${s%/}; [[ -e $s/box.json ]] || continue
+    facts "$s"
+    printf '%-24s %-12s %-10s %-8s %s\n' "${s##*/}" "$env" "$(status "$s")" "$(runs "${s##*/}" | wc -l)" "$dir"
+  done
+}
+
+cmd_sessions() {
+  local f s env dir work port
+  printf '%-24s %-8s %-36s %-12s %s\n' BOX PID SESSION UPTIME DIR
+  for f in $(runs); do
+    s=${f%/run/*}; facts "$s"
+    printf '%-24s %-8s %-36s %-12s %s\n' "${s##*/}" "${f##*/}" "$(<"$f")" "$(ps -o etime= -p "${f##*/}" | tr -d ' ')" "$dir"
+  done
+}
+
+cmd_inspect() {
+  local s f; box "${1-}"
+  jq -r --arg status "$(status "$s")" --arg here "$here" --arg last "$(cat "$s/last" 2>/dev/null || echo none)" '
+    "box:      \(.name)", "env:      \(.env), \($here)/envs", "status:   \($status)", "unit:     claude-box@\(.name)",
+    "dir:      \(.dir)", "work:     \(.work)", "ssh port: \(.port)", "kache:    \(.kache.store // "no")",
+    "state:    \(.state)", "last:     \($last)"' "$s/box.json"
+  echo "sessions:"; for f in $(runs "${s##*/}"); do echo "          $(<"$f") pid ${f##*/} up $(ps -o etime= -p "${f##*/}" | tr -d ' ')"; done
+}
+
+cmd_shell() {
+  local s env dir work port; box "${1-}"; shift
+  facts "$s"
+  [[ $PWD/ == "$dir"/* ]] || cd "$dir" || exit
+  vm_up "$s"
+  if (($#)); then in_box "$s" -T "exec $(printf '%q ' "$@")"; else in_box "$s" -t "exec bash -i"; fi
+  exit
+}
+
+# The launcher's only child is claude; ending it lets the launcher report the session id and exit.
+end_runs() { local f; for f in "$@"; do pkill -TERM -P "${f##*/}"; done; }
+
+cmd_stop() {
+  local a f found
+  (($#)) || usage
+  for a; do
+    found=
+    if [[ -e $root/$a/box.json ]]; then
+      found=1; end_runs $(runs "$a"); systemctl --user stop "claude-box@$a" 2>/dev/null
+    else
+      for f in $(runs); do [[ ${f##*/} == "$a" || $(<"$f") == "$a" ]] && { found=1; end_runs "$f"; }; done
+    fi
+    [[ -n $found ]] || die "no box or running session '$a'"
+  done
+}
+
+cmd_rm() {
+  local force= a s
+  [[ ${1-} == -f ]] && { force=1; shift; }
+  (($#)) || usage
+  for a; do
+    box "$a"
+    if [[ -n $(runs "$a") ]]; then
+      [[ -n $force ]] || die "$a has running sessions; stop them or use rm -f"
+      end_runs $(runs "$a")
+    fi
+    systemctl --user stop "claude-box@$a" 2>/dev/null
+    # A session may have left read-only directories behind, as a Nix store of its own has.
+    chmod -R u+w "$s" 2>/dev/null
+    rm -rf "$s" || die "$a was not wholly removed; see $s"
+  done
+}
+
+[[ ${0##*/} == claude-box-exec ]] && box_exec "$@"
+cmd=${1-}; shift || usage
+case $cmd in
+  run) cmd_run "$@" ;;
+  up) cmd_up "$@" ;;
+  envs) cmd_envs ;;
+  list|ls) cmd_list ;;
+  sessions|ps) cmd_sessions ;;
+  inspect) cmd_inspect "$@" ;;
+  shell) cmd_shell "$@" ;;
+  stop) cmd_stop "$@" ;;
+  rm) cmd_rm "$@" ;;
+  *) usage ;;
+esac
