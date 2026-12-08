@@ -7,6 +7,7 @@ How it works inside, the Restate service in detail, and the tests. For using it,
 | Path | What it is |
 |---|---|
 | `claude-box` | the command (bash); also `claude-box-exec`, the shell prefix Claude Code calls |
+| `lib/` | its parts, sourced by it: `box.sh` (a box at run time), `up.sh` (making a box), `commands.sh` |
 | `flake.nix` | `lib.mkBox`, `claudeBoxes`, `nixosModules`, `homeManagerModules`, packages, checks, template |
 | `nix/box.nix` | the guest: options under `box`, and the NixOS configuration around them |
 | `nix/runner.nix` | `mkBox`: builds the guest and the programs `claude-box-vm`, `claude-box-vm-stop`, `claude-box-ns` |

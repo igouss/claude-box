@@ -16,8 +16,10 @@ stdenvNoCC.mkDerivation {
   buildInputs = [ bash ];
   installPhase = ''
     install -Dm755 $src $out/bin/claude-box
+    install -Dm644 -t $out/libexec/claude-box ${../lib}/*.sh
     substituteInPlace $out/bin/claude-box \
       --replace-fail "@deps@" "${lib.makeBinPath [ coreutils findutils gnugrep gnused jq openssh procps socat util-linux ]}" \
+      --replace-fail "@lib@" "$out/libexec/claude-box" \
       --replace-fail "@flake@" "${flake}" \
       --replace-fail "@userFlake@" "${lib.optionalString (userFlake != null) userFlake}" \
       --replace-fail "@restateIngress@" "${lib.optionalString (restateIngress != null) restateIngress}" \
