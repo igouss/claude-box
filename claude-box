@@ -23,7 +23,7 @@ restate_ca=${CLAUDE_BOX_RESTATE_CA:-$restate_ca}
 
 usage() {
   cat >&2 <<EOF
-claude-box run <env> [session-id] [--json] [claude args...]
+claude-box run <env> [--inside|--rex] [session-id] [--json] [claude args...]
     Start Claude Code with its Bash tool in the box <env>-<directory name> (or \$CLAUDE_BOX_NAME).
     <env> is claudeBoxes.$system.<env> of the first flake that has it: the one in \$PWD, yours
     ($user_flake), the one claude-box came with. Or name it outright: <flake>#<env>,
@@ -31,17 +31,23 @@ claude-box run <env> [session-id] [--json] [claude args...]
     \$PWD is mounted at /work/<its name>; its host path is a symlink to that inside the box.
     CLAUDE_BOX_BACKEND=namespace makes a new box a bubblewrap namespace instead of a VM: the same
     environment and shares on the host's kernel and network, no services, started per command.
+    --inside (or CLAUDE_BOX_INSIDE=1) makes the box one that runs all of Claude Code in the box,
+    its file tools too, with the host's login and settings; only its window is on the host. A box
+    that had Claude Code on the host is restarted for it, and stays that way.
+    --rex does the same and starts Claude Code in a session of a Rex server in the box, which any
+    Rex client shows: the box is added to your Rex hosts under its name.
     A session id resumes that session; --json reads and writes stream-json. Prints the session id on exit.
     A project that declares no box of its own has its devenv.nix, flake.nix or shell.nix resolved on
     the host and laid over the environment. With kache on the host, the box compiles through it,
     reads the host's cache, and publishes what it compiles to $root/kache/remote.
-claude-box up <env>                  make and start that box without a session; prints its name
+claude-box up <env> [--inside|--rex] make and start that box without a session; prints its name
 claude-box envs                      the environments, by flake
 claude-box list                      boxes
 claude-box sessions                  running sessions
 claude-box inspect <box>             a box's facts, sessions and paths
 claude-box shell <box> [command...]  a shell, or one command, in the box
 claude-box stop <box|session-id|pid>...   end sessions; a box name also stops its VM
+Where a box is named, an environment's name means its box for the current directory.
 claude-box rm [-f] <box>...          delete boxes and what they kept in their home; -f ends their sessions first
 The VM of a box is the user unit claude-box-<box>: systemctl --user status, journalctl --user -u.
 EOF

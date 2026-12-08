@@ -13,6 +13,7 @@ How it works inside, the Restate service in detail, and the tests. For using it,
 | `nix/runner.nix` | `mkBox`: builds the guest and the programs `claude-box-vm`, `claude-box-vm-stop`, `claude-box-ns` |
 | `nix/devshell.nix` | turns a dev shell derivation into a file a shell can source |
 | `nix/package.nix`, `nix/service.nix` | the CLI and the Restate endpoint as packages |
+| `nix/rex-rune-sandboxed.nix` | Rex Rune, a third-party Rex client, wrapped in bubblewrap |
 | `nix/home-manager.nix` | `programs.claude-box` |
 | `nix/checks.nix` | the tests |
 | `envs/` | the environments this flake brings; `envs/<name>.nix` or `envs/<name>/default.nix` |
@@ -49,6 +50,23 @@ the guest applies it before sshd starts.
 - **The namespace backend** (`claude-box-ns`) runs `claude-box-enter` under bubblewrap with the guest's
   `/etc` and system profile, the same shares as binds, a cleared environment and the host's network.
 
+- **`--inside`** runs the Claude Code program itself in the box over `ssh -t`. The program is the ELF
+  that the host's `claude` wrappers end in (`$CLAUDE_BOX_CLAUDE_BIN` overrides), shared read-only at
+  `/opt/claude`; the host's `~/.claude` is shared as the box user's, and `~/.claude.json` is copied into
+  the box's home once. The project is mounted under its host path, so Claude Code's per-project
+  conversations and memory are the same on both sides, and `/work/<name>` is a link to it. The session
+  id reported on exit is the one the session started with. Asking for it on a box made without it
+  rewrites the facts and restarts the VM; there is no way back but `rm`.
+
+- **`--rex`** is `--inside` without a window: `rex` is put into the box user's `~/.local/bin`, where
+  Rex looks for it over ssh: a link when it is from the Nix store (the package's `rex` argument, the
+  flake's `rex` input), which the box sees, and a copy of the host's otherwise; `~/.local/state/claude-box/ssh/config` makes every box
+  the ssh host `<box>.claude-box`; the box is added to the user's Rex hosts; and Claude Code is started
+  with `rex -S <box> new ... -- claude-box-enter`. Rex starts its server in the box on first contact.
+  The transient unit `claude-box-<box>-rex` (an `ssh -N -L`, bound to the VM's unit) forwards the
+  server's socket to `$XDG_RUNTIME_DIR/claude-box/rex/<box>.sock`.
+  Such a session has no launcher on the host, so `claude-box sessions` does not list it.
+
 Environment resolution for `claude-box run <name>`: the flake in `$PWD` (only if its `flake.nix`
 mentions `claudeBoxes`), then `$CLAUDE_BOX_FLAKE` or `~/.config/claude-box`, then the flake the command
 was built from. `<flake>#<name>` and the store path of a built box are taken as given.
@@ -65,7 +83,7 @@ environment, directory and conversation.
 
 | Handler | Input | Does |
 |---|---|---|
-| `up` | `{ env, dir, backend? }` | make and start the box for that directory; safe to repeat |
+| `up` | `{ env, dir, backend?, inside? }` | make and start the box for that directory; safe to repeat |
 | `prompt` | `{ prompt, sessionId?, newSession?, model?, allowedTools?, claudeArgs? }` | one turn of Claude Code in the box, continuing its conversation; returns `{ result, sessionId, isError, costUsd, durationMs, turns }` |
 | `exec` (shared) | `{ command }` | a shell command in the box, without waiting for a prompt in progress |
 | `status` (shared) | | what the object remembers and whether the VM runs |

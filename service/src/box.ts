@@ -10,7 +10,13 @@ const STDOUT_LIMIT = 16 * 1024 * 1024;
 const TAIL = 8 * 1024;
 
 /** What the object remembers: which environment and directory the box is for, and its conversation. */
-export type Box = { env: string; dir: string; backend?: Backend };
+export type Box = {
+  env: string;
+  dir: string;
+  backend?: Backend;
+  /** Run all of Claude Code in the box, its file tools too, instead of only its Bash tool. */
+  inside?: boolean;
+};
 /** vm: a NixOS microVM. namespace: the same environment in a bubblewrap namespace, started per command, without services. */
 export type Backend = "vm" | "namespace";
 export type State = { box: Box; session: string };
@@ -43,7 +49,7 @@ export type Status = { box: Box | null; session: string | null; vm: string };
 export type Done = { code: number; stdout: string; stderr: string };
 
 /** Never rejects for a failing command: the exit code is a result, journaled like any other. */
-export function run(program: string, args: string[], opts: { cwd?: string; box?: string; backend?: Backend } = {}): Promise<Done> {
+export function run(program: string, args: string[], opts: { cwd?: string; box?: string; backend?: Backend; inside?: boolean } = {}): Promise<Done> {
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, {
       cwd: opts.cwd,
@@ -51,6 +57,7 @@ export function run(program: string, args: string[], opts: { cwd?: string; box?:
         ...process.env,
         ...(opts.box === undefined ? {} : { CLAUDE_BOX_NAME: opts.box }),
         ...(opts.backend === undefined ? {} : { CLAUDE_BOX_BACKEND: opts.backend }),
+        ...(opts.inside ? { CLAUDE_BOX_INSIDE: "1" } : {}),
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -83,17 +90,18 @@ export async function up(ctx: restate.ObjectContext<State>, req: UpRequest): Pro
   }
   const had = await ctx.get("box");
   const backend: Backend = req.backend ?? "vm";
+  const inside: boolean = req.inside === true;
   if (backend !== "vm" && backend !== "namespace") throw new restate.TerminalError("backend is vm or namespace");
-  if (had !== null && (had.env !== req.env || had.dir !== req.dir || (had.backend ?? "vm") !== backend)) {
+  if (had !== null && (had.env !== req.env || had.dir !== req.dir || (had.backend ?? "vm") !== backend || (had.inside ?? false) !== inside)) {
     throw new restate.TerminalError(`the box ${ctx.key} is for ${had.env} in ${had.dir}; remove it first, or use another key`);
   }
   const done = await ctx.run("claude-box up", async () => {
     const isDir = await stat(req.dir).then((s) => s.isDirectory(), () => false);
     if (!isDir) throw new restate.TerminalError(`no directory ${req.dir} on this host`);
-    return run(CLAUDE_BOX, ["up", req.env], { cwd: req.dir, box: ctx.key, backend });
+    return run(CLAUDE_BOX, ["up", req.env], { cwd: req.dir, box: ctx.key, backend, inside });
   });
   if (done.code !== 0) throw failed("claude-box up", done);
-  const box: Box = { env: req.env, dir: req.dir, backend };
+  const box: Box = { env: req.env, dir: req.dir, backend, inside };
   ctx.set("box", box);
   return box;
 }

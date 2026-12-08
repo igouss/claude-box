@@ -7,6 +7,8 @@
 , # a Restate ingress boxes may call back to, and the file of the CA that signed its certificate
   restateIngress ? null
 , restateCa ? null
+, # the Rex multiplexer for --rex; null: the rex on the host's PATH, copied into boxes
+  rex ? null
 }:
 stdenvNoCC.mkDerivation {
   pname = "claude-box";
@@ -18,7 +20,7 @@ stdenvNoCC.mkDerivation {
     install -Dm755 $src $out/bin/claude-box
     install -Dm644 -t $out/libexec/claude-box ${../lib}/*.sh
     substituteInPlace $out/bin/claude-box \
-      --replace-fail "@deps@" "${lib.makeBinPath [ coreutils findutils gnugrep gnused jq openssh procps socat util-linux ]}" \
+      --replace-fail "@deps@" "${lib.makeBinPath ([ coreutils findutils gnugrep gnused jq openssh procps socat util-linux ] ++ lib.optional (rex != null) rex)}" \
       --replace-fail "@lib@" "$out/libexec/claude-box" \
       --replace-fail "@flake@" "${flake}" \
       --replace-fail "@userFlake@" "${lib.optionalString (userFlake != null) userFlake}" \

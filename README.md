@@ -56,6 +56,8 @@ Either way you get the `claude-box` command.
 
 ```sh
 claude-box run default                 # Claude Code in this directory, Bash in the box
+claude-box run default --inside        # all of Claude Code in the box, file tools too
+claude-box run default --rex           # the same, in a Rex session inside the box
 claude-box run default <session-id>    # pick a conversation back up
 claude-box list                        # your boxes and whether they are running
 claude-box shell <box>                 # a terminal inside a box
@@ -64,12 +66,62 @@ claude-box stop <box>                  # shut the VM down; its files stay
 claude-box rm <box>                    # delete the box
 ```
 
-A box is named after the environment and the directory, such as `default-myproject`. When you leave
+A box is named after the environment and the directory, such as `default-myproject`. Inside that
+directory the environment's name is enough: `claude-box stop default`. When you leave
 Claude Code, the session id is printed so you can resume later. The box keeps running between
 sessions until you stop it or reboot.
 
 Anything after the environment name is passed to `claude`, so `claude-box run default --model opus` and
 `claude-box run default -p "run the tests"` work as you would expect.
+
+### Running all of Claude Code in the box
+
+By default only the Bash tool runs in the box; Read, Edit, Write and the other file tools act on your
+machine. To put everything in the box:
+
+```sh
+claude-box run default --inside        # or CLAUDE_BOX_INSIDE=1
+```
+
+Claude Code itself then runs in the box and only its window is on your machine. Its file tools see
+the box's files: your project (under the same path as on your machine) and nothing else of yours.
+It uses your installed Claude Code and your login, settings and conversations, so the box does see
+your `~/.claude` directory.
+
+Things that live on your machine are not there: hooks, MCP servers and status-line scripts that call
+programs the environment does not have will fail, and so will pasting images or opening your editor.
+A box that has run Claude Code on your machine is restarted when you first ask for `--inside`, and
+keeps running it inside from then on; `claude-box rm` the box to go back.
+
+### In a Rex session inside the box
+
+If you use the Rex multiplexer, `claude-box run default --rex` starts Claude Code in a session of a
+Rex server that runs inside the box, and returns at once. The box is added to your Rex hosts under
+its name, so a Rex client shows the session, and it keeps running when no client is connected:
+
+```sh
+rex -S default-myproject ls            # the sessions in the box
+rex -S default-myproject capture -s claude-1a2b3c4d --trim
+```
+
+Rex reaches the box through ssh, as the host `<box>.claude-box`. For that, put this line at the top of
+`~/.ssh/config` once: `Include ~/.local/state/claude-box/ssh/config`. After it, `ssh <box>.claude-box`
+works too. A client on another device needs its own way to that ssh host.
+
+The box's Rex server is also a socket on your machine, `$XDG_RUNTIME_DIR/claude-box/rex/<box>.sock`, for
+clients that take one: `rex -S unix://<that path> ls`, or an unofficial Linux client such as Rex Rune
+with `--endpoint unix://<that path>`. The socket is there after `claude-box run <env> --rex` or
+`claude-box up <env> --rex`, until the box stops.
+
+With home-manager, `programs.claude-box.rex.enable = true` makes claude-box use the Rex multiplexer
+from Nix (Superlogical's own flake of its release binary, the stable channel), on your machine's side
+and in the boxes; without it, claude-box uses the `rex` on your PATH and copies it into a box.
+
+`programs.claude-box.rex.client.enable = true` installs `rex-rune-sandboxed`, which
+runs Rex Rune in a bubblewrap sandbox that reaches those sockets and nothing else of yours:
+`rex-rune-sandboxed <box>`. It runs the Rex Rune you installed in `~/.local/bin`, or the package you
+set as `rex.client.package`. If home-manager manages your ssh configuration (`programs.ssh.enable`),
+the `Include` line above is added for you.
 
 ### What is shared with your machine
 

@@ -4,8 +4,11 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/5d2b81a7a3be3e2f832879028e4d60abbf58e9a0";
   inputs.microvm = { url = "github:microvm-nix/microvm.nix"; inputs.nixpkgs.follows = "nixpkgs"; };
   inputs.home-manager = { url = "github:nix-community/home-manager"; inputs.nixpkgs.follows = "nixpkgs"; };
+  # The Rex multiplexer, for claude-box run <env> --rex: Superlogical's own flake of its release binary.
+  # Used only where asked for (programs.claude-box.rex.enable). The channels are stable, preview and snapshot.
+  inputs.rex = { url = "https://pkgs.superlogical.com/rex/nix/stable.tar.gz"; inputs.nixpkgs.follows = "nixpkgs"; };
 
-  outputs = { self, nixpkgs, microvm, home-manager }:
+  outputs = { self, nixpkgs, microvm, home-manager, rex }@inputs:
     let
       inherit (nixpkgs) lib;
       system = "x86_64-linux";
@@ -28,6 +31,8 @@
       packages.${system} = rec {
         claude-box = pkgs.callPackage ./nix/package.nix { flake = self; };
         service = pkgs.callPackage ./nix/service.nix { inherit claude-box; };
+        rex-rune-sandboxed = pkgs.callPackage ./nix/rex-rune-sandboxed.nix { };
+        rex = inputs.rex.packages.${system}.default;
         default = claude-box;
       };
 

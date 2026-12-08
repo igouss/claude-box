@@ -10,7 +10,14 @@ import type { Workspace } from "./workspace.js";
 const BOX: ClaudeBox = { name: "ClaudeBox" };
 const WS: Workspace = { name: "Workspace" };
 
-export type Task = { prompt: string; repo: string; base?: string; model?: string };
+export type Task = {
+  prompt: string;
+  repo: string;
+  base?: string;
+  model?: string;
+  /** Run all of Claude Code in the box, so the agent's file tools cannot reach the host. */
+  inside?: boolean;
+};
 export type Outcome = {
   id: string;
   env: string;
@@ -42,7 +49,7 @@ export const patterns = restate.service({
     /** One agent, one environment, one private copy of the repository. */
     attempt: async (ctx: restate.Context, req: { id: string; env: string; task: Task }): Promise<Outcome> => {
       const ws = await ctx.objectClient(WS, req.id).create({ repo: req.task.repo, base: req.task.base });
-      await ctx.objectClient(BOX, req.id).up({ env: req.env, dir: ws.path });
+      await ctx.objectClient(BOX, req.id).up({ env: req.env, dir: ws.path, inside: req.task.inside });
       return turn(ctx, req.id, req.env, req.task.prompt, req.task.model);
     },
 

@@ -6,7 +6,7 @@ let
   cfg = config.programs.claude-box;
   inherit (lib) mkOption mkEnableOption types;
   packages = self.packages.${pkgs.stdenv.hostPlatform.system};
-  package = cfg.package.override { userFlake = cfg.flake; restateIngress = cfg.restate.ingress; restateCa = cfg.restate.caFile; };
+  package = cfg.package.override { userFlake = cfg.flake; restateIngress = cfg.restate.ingress; restateCa = cfg.restate.caFile; rex = if cfg.rex.enable then cfg.rex.package else null; };
 in
 {
   options.programs.claude-box = {
@@ -34,6 +34,21 @@ in
         description = "The CA that signed the ingress's certificate, when it is not a public one. A path on the host, read when a box is made.";
       };
     };
+    rex.enable = mkEnableOption ''
+      the Rex multiplexer from Nix for claude-box run <env> --rex, on this machine's side and in the
+      boxes. Without it, claude-box uses the rex on your PATH and copies it into a box'';
+    rex.package = mkOption { type = types.package; default = packages.rex; defaultText = "the rex input of this flake"; };
+    rex.client = {
+      enable = mkEnableOption ''
+        rex-rune-sandboxed: Rex Rune, an unofficial Linux client for the Rex multiplexer, in a sandbox
+        that reaches only the Rex servers of boxes (claude-box run <env> --rex)'';
+      package = mkOption {
+        type = types.nullOr types.package;
+        default = null;
+        example = lib.literalExpression "inputs.rex-rune.packages.x86_64-linux.default";
+        description = "The Rex Rune to run. Unset: the one you installed at ~/.local/bin/rex-rune.";
+      };
+    };
     kache.remote = mkEnableOption ''
       the host's kache reading what boxes compiled. This writes ~/.config/kache/config.toml, which
       then is no longer yours to edit by hand'';
@@ -53,6 +68,15 @@ in
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     { home.packages = [ package ]; }
+
+    (lib.mkIf cfg.rex.client.enable {
+      home.packages = [ (packages.rex-rune-sandboxed.override { rex-rune = cfg.rex.client.package; }) ];
+    })
+
+    # Rex reaches a box as the ssh host <box>.claude-box; claude-box writes what that means.
+    (lib.mkIf config.programs.ssh.enable {
+      programs.ssh.includes = [ "${config.xdg.stateHome}/claude-box/ssh/config" ];
+    })
 
     (lib.mkIf cfg.kache.remote {
       xdg.configFile."kache/config.toml".text = ''

@@ -1,11 +1,21 @@
 # A box at run time: finding it, reaching it over ssh or as a namespace, building its environment and
 # starting its VM. Sourced by claude-box.
 
-box() { [[ ${1-} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ && -e $root/$1/box.json ]] || die "no box named '${1-}'"; s=$root/$1; }
+# here <name>: a box's name, or an environment's, which then means its box for this directory
+here() {
+  local n=${1-}
+  [[ -z $n || -e $root/$n/box.json ]] || n=$n-$(printf %s "${PWD##*/}" | tr -c 'A-Za-z0-9_.-' -)
+  [[ -e $root/$n/box.json ]] && echo "$n" || echo "${1-}"
+}
+box() {
+  local n; n=$(here "${1-}")
+  [[ $n =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ && -e $root/$n/box.json ]] || die "no box named '${1-}'; see claude-box list"
+  s=$root/$n
+}
 # facts <state>: the box's env, dir and work, and where its environment is from
 facts() {
-  local f; mapfile -t f < <(jq -r '.env, .dir, .work, .flake // "", .attr // "", .backend // "vm"' "$1/box.json")
-  env=${f[0]} dir=${f[1]} work=${f[2]} flake=${f[3]} attr=${f[4]} backend=${f[5]}
+  local f; mapfile -t f < <(jq -r '.env, .dir, .work, .flake // "", .attr // "", .backend // "vm", .inside // false' "$1/box.json")
+  env=${f[0]} dir=${f[1]} work=${f[2]} flake=${f[3]} attr=${f[4]} backend=${f[5]} inside=${f[6]}
 }
 
 # Run files are <box>/run/<launcher pid> holding the session id; one whose launcher died is dropped.
@@ -38,7 +48,7 @@ in_box() {
 }
 
 box_exec() {
-  local cmd=$1 s=${CLAUDE_BOX_STATE:?} rc cwd p env dir work flake attr backend
+  local cmd=$1 s=${CLAUDE_BOX_STATE:?} rc cwd p env dir work flake attr backend inside
   # The session id changes on /clear and /resume; the launcher reads the last one back on exit.
   [[ -n ${CLAUDE_CODE_SESSION_ID-} && -e ${CLAUDE_BOX_RUN-} ]] && echo "$CLAUDE_CODE_SESSION_ID" > "$CLAUDE_BOX_RUN"
   # Hooks come through the prefix too and name host paths, so they stay on the host.
